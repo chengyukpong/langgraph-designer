@@ -1,0 +1,224 @@
+import { useMemo, useState, useEffect } from 'react';
+
+function slug(s) {
+  return (s || 'node').toLowerCase().replace(/[^a-z0-9]+/g, '_').replace(/^_|_$/g, '') || 'node';
+}
+
+function generateCode(nodes, edges) {
+  if (nodes.length === 0) return '# Add some nodes to generate code';
+
+  const imports = new Set(['from langgraph.graph import StateGraph']);
+  const nodeDefs = [];
+  const edgeDefs = [];
+  const condDefs = [];
+  const addNodeCalls = [];
+  const hasHuman = nodes.some((n) => n.type === 'human');
+
+  nodes.forEach((n) => {
+    const fnName = slug(n.data.label);
+    const body = n.data.code || n.data.label;
+
+    switch (n.type) {
+      case 'start':
+        break;
+      case 'end':
+        break;
+      case 'llm':
+        imports.add('from langchain_openai import ChatOpenAI');
+        nodeDefs.push(
+`def ${fnName}(state: dict) -> dict:
+    """${body}"""
+    model = ChatOpenAI(model="${n.data.model || 'gpt-4o'}")
+    response = model.invoke(state["messages"])
+    return {"messages": state["messages"] + [response]}`
+        );
+        addNodeCalls.push(`graph.add_node("${fnName}", ${fnName})`);
+        break;
+      case 'tool':
+        imports.add('from langchain_core.tools import tool');
+        nodeDefs.push(
+`@tool
+def ${fnName}(query: str) -> str:
+    """${body}"""
+    # TODO: implement tool logic
+    return f"Result for: {query}"`
+        );
+        addNodeCalls.push(`graph.add_node("${fnName}", ${fnName})`);
+        break;
+      case 'condition':
+        nodeDefs.push(
+`def ${fnName}(state: dict) -> str:
+    """${body}"""
+    ${n.data.conditionExpr ? `if ${n.data.conditionExpr}:\n        return "yes"\n    return "no"` : '# TODO: implement condition\n    return "yes"'  }`
+        );
+        break;
+      case 'state':
+        nodeDefs.push(
+`def ${fnName}(state: dict) -> dict:
+    """${body}"""
+    # TODO: update state
+    return state`
+        );
+        addNodeCalls.push(`graph.add_node("${fnName}", ${fnName})`);
+        break;
+      case 'human':
+        imports.add('from langgraph.checkpoint.memory import MemorySaver');
+        imports.add('from langgraph.types import interrupt');
+        nodeDefs.push(
+`def ${fnName}(state: dict) -> dict:
+    """${body}"""
+    user_input = interrupt("Waiting for human input...")
+    return {"messages": state["messages"] + [{"role": "human", "content": user_input}]}`
+        );
+        addNodeCalls.push(`graph.add_node("${fnName}", ${fnName})`);
+        break;
+      case 'subgraph':
+        nodeDefs.push(
+`def ${fnName}(state: dict) -> dict:
+    """${body}"""
+    # TODO: invoke subgraph
+    return state`
+        );
+        addNodeCalls.push(`graph.add_node("${fnName}", ${fnName})`);
+        break;
+      default:
+        nodeDefs.push(
+`def ${fnName}(state: dict) -> dict:
+    """${body}"""
+    # TODO: implement logic
+    return state`
+        );
+        addNodeCalls.push(`graph.add_node("${fnName}", ${fnName})`);
+    }
+  });
+
+  // Edges
+  const condNodes = nodes.filter((n) => n.type === 'condition');
+  const nonTerminal = nodes.filter((n) => n.type !== 'start' && n.type !== 'end' && n.type !== 'condition');
+
+  // Entry point
+  const startNode = nodes.find((n) => n.type === 'start');
+  if (startNode) {
+    const outEdge = edges.find((e) => e.source === startNode.id);
+    if (outEdge) {
+      const target = nodes.find((n) => n.id === outEdge.target);
+      if (target && target.type !== 'end') {
+        edgeDefs.push(`graph.set_entry_point("${slug(target.data.label)}")`);
+      }
+    }
+  }
+
+  // Normal edges
+  nonTerminal.forEach((n) => {
+    const outEdges = edges.filter((e) => e.source === n.id);
+    outEdges.forEach((e) => {
+      const target = nodes.find((t) => t.id === e.target);
+      if (!target) return;
+      if (target.type === 'end') {
+        edgeDefs.push(`graph.add_edge("${slug(n.data.label)}", "__end__")`);
+      } else if (target.type !== 'condition') {
+        edgeDefs.push(`graph.add_edge("${slug(n.data.label)}", "${slug(target.data.label)}")`);
+      }
+    });
+  });
+
+  // Conditional edges
+  condNodes.forEach((cn) => {
+    const outEdges = edges.filter((e) => e.source === cn.id);
+    if (outEdges.length > 0) {
+      const mapping = outEdges.map((e) => {
+        const target = nodes.find((n) => n.id === e.target);
+        const key = e.label?.toLowerCase() || (outEdges.indexOf(e) === 0 ? 'yes' : 'no');
+        const targetName = target?.type === 'end' ? '__end__' : slug(target?.data.label || 'unknown');
+        return `"${key}": "${targetName}"`;
+      }).join(', ');
+      condDefs.push(
+`graph.add_conditional_edges("${slug(cn.data.label)}", ${slug(cn.data.label)}, {${mapping}})`
+      );
+    }
+  });
+
+  // Add condition nodes
+  condNodes.forEach((cn) => {
+    addNodeCalls.push(`graph.add_node("${slug(cn.data.label)}", ${slug(cn.data.label)})`);
+  });
+
+  const compileLine = hasHuman
+    ? 'checkpointer = MemorySaver()\napp = graph.compile(checkpointer=checkpointer)'
+    : 'app = graph.compile()';
+
+  return `"""
+LangGraph DAG — Generated by LangGraph DAG Designer
+"""
+${[...imports].sort().join('\n')}
+
+
+# ── State ──
+
+class AgentState(TypedDict):
+    messages: list
+
+
+# ── Node Functions ──
+
+${nodeDefs.join('\n\n\n')}
+
+
+# ── Build Graph ──
+
+graph = StateGraph(AgentState)
+
+# Add nodes
+${addNodeCalls.join('\n')}
+
+# Add edges
+${edgeDefs.join('\n')}
+${condDefs.length > 0 ? '\n' + condDefs.join('\n') : ''}
+
+# Compile
+${compileLine}
+
+
+# ── Run ──
+
+if __name__ == "__main__":
+    result = app.invoke({"messages": [{"role": "user", "content": "Hello!"}]})
+    print(result)
+`;
+}
+
+export default function CodeModal({ isOpen, onClose, nodes, edges }) {
+  const [copied, setCopied] = useState(false);
+  const code = useMemo(() => generateCode(nodes, edges), [nodes, edges]);
+
+  useEffect(() => {
+    if (copied) {
+      const t = setTimeout(() => setCopied(false), 2000);
+      return () => clearTimeout(t);
+    }
+  }, [copied]);
+
+  const copy = () => {
+    navigator.clipboard.writeText(code).then(() => setCopied(true));
+  };
+
+  return (
+    <div className={`modal-overlay ${isOpen ? 'open' : ''}`} onClick={onClose}>
+      <div className="modal" onClick={(e) => e.stopPropagation()}>
+        <div className="modal-header">
+          <h3>Generated Python Code</h3>
+          <button onClick={onClose}>×</button>
+        </div>
+        <div className="modal-body">
+          <pre>{code}</pre>
+        </div>
+        <div className="modal-footer">
+          <button onClick={onClose}>Close</button>
+          <button className="primary" onClick={copy}>
+            {copied ? '✓ Copied!' : 'Copy to Clipboard'}
+          </button>
+        </div>
+      </div>
+    </div>
+  );
+}
